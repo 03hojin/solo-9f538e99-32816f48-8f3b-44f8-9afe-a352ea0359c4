@@ -7,6 +7,8 @@
 - 求解同时满足「三口容量 + 改道上限」的整表试排，给出每口预计负载与改道流量；
 - 确认时按**最新速率 + 当前在用表**重新复核：通过才**整表原子生效**；无解或复核失败一律**沿用在用表**并给出原因；
 - 发送**带桶号的本地 UDP 探测包**（`ECMP-PROBE-V1 bucket=n nonce=…`），由三个出口采集器实际收包并回执，核对每个桶的真实出口；
+- **探测轮按版钉死**：每轮在开始时锁定同一版在用表（表版本号 + 12 桶→口快照）再发包与核对；网管即使在一轮发包/等回执期间确认改道，该轮仍返回**同一版表的结果和所用版号**（`table_version`），不会一轮混用两张表却报全匹配；
+- **观测按当前表版本给状态**：改道刚生效时 `/api/probe/observations` 的 `current_check.state=pending`（新表尚未核对），同版探测轮结束后才给 `completed` 矩阵；旧轮晚完成只归档到自己的版本，不改写当前表核对状态；确认失败时当前表已有结果照常可查。
 - 提供可一键启动的 **Docker Compose** 环境（1 个 API + 3 个 UDP 出口采集器）。
 
 > 详细实现说明、本机实测记录与待补项见 [`docs/交付报告.md`](docs/交付报告.md)；
@@ -115,13 +117,32 @@ curl -X POST http://localhost:8000/api/plans/<plan_id>/verify
 curl -X POST http://localhost:8000/api/plans/<plan_id>/confirm
 
 # 6) 发一轮带桶号 UDP 探测并拿回“期望出口 vs 实际收到出口”矩阵
+#    响应含 round_id / table_version（本轮钉住的表版本）/ table_snapshot /
+#    current_table_version / table_changed_during_round；轮内换表也只按钉版核对
 curl -X POST http://localhost:8000/api/probe/round \
   -H 'Content-Type: application/json' -d '{"wait_seconds":4}'
 
-# 7) 审计 / 重置
+# 7) 观测：current_table_version + current_check.state
+#    pending=当前新表尚未核对；running=同版轮进行中；completed=含该轮 12 行矩阵
+curl http://localhost:8000/api/probe/observations
+# 轮次历史与单轮详情（每轮带 table_version / table_snapshot / 迟到回执）
+curl http://localhost:8000/api/probe/rounds
+curl http://localhost:8000/api/probe/rounds/rnd_xxxxxxxxxxxx
+
+# 8) 审计 / 重置
 curl http://localhost:8000/api/audit?limit=50
 curl -X POST http://localhost:8000/api/reset
 ```
+
+> **交错场景自测**（发包与确认交错、旧回执迟到、确认失败）：
+> - 对已启动的 Compose/本地栈做黑盒状态机验收：`python3 scripts/verify_live.py`
+>   （实录 `artifacts/live-race-walkthrough.txt`，23 项断言全过）；
+> - 确定性交错自测（脚本自拉真实 uvicorn + 可延迟回执的 UDP 采集器，覆盖
+>   「旧轮等回执时确认改道 → 旧轮按 v1 定稿、观测仍显示 v2 pending → 新轮用 v2 →
+>   确认失败保留 v2 结果」）：`python3 scripts/verify_race.py`
+>   （实录 `artifacts/race-verification.txt`，41 项断言全过）；
+> - 单元/接口回归：`python3 -m unittest discover -s tests -v`（20 个测试，
+>   含 `tests/test_probe_race.py` 的「第 4 包后确认换表」钉版回归）。
 
 ## 5. 目录结构
 
@@ -139,12 +160,18 @@ curl -X POST http://localhost:8000/api/reset
 ├── scripts/
 │   ├── run_local.sh      # 本机一键启动（3 采集器 + API）
 │   ├── run_demo.py        # 三场景端到端试跑 + 断言 + 实录
+│   ├── verify_live.py     # 对已启动栈（Compose/本地）的钉版观测黑盒验收
+│   ├── verify_race.py     # 发包/确认交错 + 旧回执迟到 + 确认失败的确定性自测
 │   └── udp_probe.py      # 手工带桶号 UDP 探测 CLI
 ├── tests/
 │   ├── test_solver.py    # 求解/复核单元测试（标准库）
-│   └── test_api.py       # FastAPI 接口测试（有 httpx 时运行）
-├── docs/交付报告.md        # 实现 / 实测 / 待补项
+│   ├── test_api.py       # FastAPI 接口测试（有 httpx 时运行）
+│   └── test_probe_race.py# 探测轮钉版/观测状态机回归（真实临时 UDP 端口）
+├── docs/交付报告.md        # 实现 / 实测 / 待补项（含本轮钉版修复专章）
 ├── docs/demo-transcript.txt # 三场景端到端试跑实录快照
+├── docs/race-verification.txt   # 交错自测实录（41 断言）
+├── docs/live-race-walkthrough.txt # 对运行栈的黑盒验收实录（23 断言）
+├── docs/bug-before-fix.txt      # 修复前旧代码复现证据
 ├── artifacts/demo-transcript.txt  # run_demo.py 最新一次实录输出
 ├── Dockerfile             # 同一镜像：app 与 collector 两种命令
 ├── docker-compose.yml     # app + egress-p1/p2/p3 + 卷 + 健康检查
@@ -159,4 +186,4 @@ curl -X POST http://localhost:8000/api/reset
 3. **双硬约束**：`Σ速率(assigned→p) ≤ 容量[p]`；`Σ速率(b: 新表≠在用表) ≤ 改道上限`。
 4. **有解才给试排**：返回完整试排表、各口预计负载/利用率/余量、改道明细分项与合计；无解返回 `feasible:false` 和量化诊断（总容量缺口或最小改道流量 vs 上限）。
 5. **确认时二次复核**：`/confirm` 在同一把锁内用**当前最新速率与当前在用表**重算两条硬约束；任一不过返回 409 与原因，**不替换**在用表；通过则整表替换、版本号 +1、写审计。
-6. **UDP 实证**：探测包携带桶号与 nonce；按在用表选出口发送；采集器真实 `recvfrom` 后写 `receipts_Px.jsonl` 并回调；`/api/probe/round` 输出每桶期望/实际出口与匹配结果。
+6. **UDP 实证与轮次钉版**：探测包携带桶号与 nonce；每轮在 `Store.start_round` 锁内钉住 `table_version` 与该版 `{桶: 出口}` 快照，轮内所有包按快照选口发送（`app/main.py:probe_round`）；采集器真实 `recvfrom` 后写 `receipts_Px.jsonl` 并回调；轮定稿按钉版快照逐桶核对，响应含 `round_id/table_version/table_snapshot/current_table_version/table_changed_during_round`。`GET /api/probe/observations` 以**当前表版本**为锚返回 `current_check.state`（`pending/running/completed`）与当前版矩阵；每版核对槽 `table_checks[version]` 只由该版轮次定稿写入，旧轮晚完成或旧回执迟到都不能改写当前表状态；确认失败不触碰探测状态，当前版结果照常可查。另有 `GET /api/probe/rounds` 与 `/api/probe/rounds/{round_id}` 审计每轮所用版号与明细。

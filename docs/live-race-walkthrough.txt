@@ -1,0 +1,39 @@
+==============================================================================
+钉版观测黑盒验收（对已运行的 Compose / 本地栈）
+BASE_URL=http://127.0.0.1:8000  时间=2026-12-04T05:52:27
+实录=/workspace/artifacts/live-race-walkthrough.txt
+==============================================================================
+[健康检查] ok，当前表 v1，targets={'P1': '127.0.0.1:9101', 'P2': '127.0.0.1:9102', 'P3': '127.0.0.1:9103'}
+  [PASS] /docs Swagger UI 可访问（在浏览器打开 http://127.0.0.1:8000/docs 可逐项 Try it out）
+  [PASS] OpenAPI 含钉版轮次与观测接口
+  [PASS] reset 回种子 v1
+  [PASS] 标准方案：桶 5 P1→P3
+  [PASS] 确认改道成功，表版本 1→2
+  改道后立即观测: current_table_version=2 state=pending round_id=None
+  [PASS] observations.current_table_version=2
+  [PASS] 新表 v2 尚未核对（state=pending）
+  [PASS] pending 时 last_round=[]（不返回旧表矩阵）
+  [PASS] POST /api/probe/round 200
+  新表轮次: round_id=rnd_f927b31781a7 table_version=v2 changed_mid_round=False 回执=12/12 匹配=12
+  [PASS] 轮次响应携带所用版号 table_version=2
+  [PASS] 本轮期间未再换表
+  [PASS] 新表轮 12/12 全部匹配
+  [PASS] 桶 5 按新表期望/实际均为 P3
+  探测后观测: state=completed round_id=rnd_f927b31781a7 matched=12/12
+  [PASS] 新表探测结束后观测给出 completed 结果且指向本轮
+  [PASS] 当前 v2 核对结果 12/12 一致
+  [PASS] last_round 为当前 v2 的 12 行矩阵
+  [PASS] 轮次历史含 v2 本轮
+  [PASS] 在 v2 上生成后续方案
+  [PASS] 方案生成后桶 1 速率改为 150（制造复核失败）
+  [PASS] 陈旧方案确认 409 且 applied=false
+  [PASS] 确认失败后在用表仍为 v2（桶5=P3）
+  [PASS] 确认失败后 v2 的 R 轮核对结果原样可查
+  [PASS] GET /api/probe/rounds/{id} 可查
+
+[收尾] 已 POST /api/reset 恢复种子基线，可直接在 /docs 按 README 流程演示。
+
+==============================================================================
+黑盒验收结果：全部断言通过 ✔（pending→completed 状态机、钉版号、失败保留结果、/docs 契约）
+实录: /workspace/artifacts/live-race-walkthrough.txt
+==============================================================================

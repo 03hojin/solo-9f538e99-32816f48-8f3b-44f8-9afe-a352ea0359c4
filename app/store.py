@@ -63,6 +63,11 @@ class Store:
         self.plans: Dict[str, Dict[str, Any]] = {}
         self.probes: Dict[str, Dict[str, Any]] = {}
         self.receipts: Dict[str, Dict[str, Any]] = {}
+        # 探测轮登记：每个轮次在创建时钉住一个表版本与该版整表快照，
+        # 轮内所有包都按这份快照选口；旧轮晚完成只写它自己版本的核对槽位。
+        self.rounds: Dict[str, Dict[str, Any]] = {}
+        #: table_version -> 该版本最近一次已完成探测轮的核对摘要
+        self.table_checks: Dict[int, Dict[str, Any]] = {}
         self.last_round: List[Dict[str, Any]] = []
         self.audit_events: List[Dict[str, Any]] = []
         self._audit_seq = 0
@@ -264,10 +269,25 @@ class Store:
             self.plans.clear()
             self.probes.clear()
             self.receipts.clear()
+            self.rounds.clear()
+            self.table_checks.clear()
             self.last_round = []
             self._persist_locked()
             self._audit_locked("reset_to_seed", {"reason": "operator/demo reset"})
             return self.state_view()
+
+    # ---------- 表版本快照（探测轮钉版） ----------
+
+    def current_table_version(self) -> int:
+        with self.lock:
+            return int(self.state["version"])
+
+    def table_snapshot(self, bucket_ids: List[int]) -> tuple[int, Dict[int, str]]:
+        """在同一把锁内取「当前表版本 + 指定桶→出口」快照，供一轮探测全程使用。"""
+        with self.lock:
+            version = int(self.state["version"])
+            snapshot = {int(b): str(self.state["active"][int(b)]) for b in bucket_ids}
+            return version, snapshot
 
     # ---------- 试排方案 ----------
 
@@ -456,14 +476,68 @@ class Store:
                 "state": self.state_view(),
             }
 
-    # ---------- UDP 探测 ----------
+    # ---------- UDP 探测轮（每轮钉住同一版在用表） ----------
+
+    @staticmethod
+    def _round_public_locked(rnd: Dict[str, Any]) -> Dict[str, Any]:
+        """深拷贝轮次记录用于返回/序列化（rows/summary 在定稿时写入）。"""
+        return json.loads(json.dumps(rnd, ensure_ascii=False))
+
+    def start_round(self, *, bucket_ids: List[int], wait_seconds: float) -> Dict[str, Any]:
+        """创建探测轮，并在同一把锁内钉住当前表版本与「桶→出口」快照。
+
+        轮次一旦创建，其后即使 /confirm 整表换版，本轮所有包仍按这份快照选口；
+        轮次结果始终携带自己的 ``table_version``，不会与别的表版本混淆。
+        """
+        with self.lock:
+            version = int(self.state["version"])
+            snapshot = {int(b): str(self.state["active"][int(b)]) for b in bucket_ids}
+            round_id = "rnd_" + uuid.uuid4().hex[:12]
+            rnd: Dict[str, Any] = {
+                "round_id": round_id,
+                "table_version": version,
+                "table_snapshot": {str(b): snapshot[b] for b in bucket_ids},
+                "bucket_ids": [int(b) for b in bucket_ids],
+                "wait_seconds": float(wait_seconds),
+                "nonces": [],
+                "status": "running",  # running -> completed
+                "created_at": now_iso(),
+                "started_at": now_iso(),
+                "finished_at": None,
+                "rows": [],
+                "summary": None,
+                "late_receipts": [],
+            }
+            self.rounds[round_id] = rnd
+            self._audit_locked(
+                "probe_round_started",
+                {
+                    "round_id": round_id,
+                    "table_version": version,
+                    "bucket_ids": [int(b) for b in bucket_ids],
+                    "wait_seconds": float(wait_seconds),
+                },
+            )
+            return self._round_public_locked(rnd)
 
     def record_probe_packet(
-        self, *, nonce: str, bucket_id: int, expected_port: str, target: str, payload: str
+        self,
+        *,
+        nonce: str,
+        bucket_id: int,
+        expected_port: str,
+        target: str,
+        payload: str,
+        round_id: Optional[str] = None,
+        table_version: Optional[int] = None,
     ) -> None:
         with self.lock:
+            if table_version is None and round_id is not None and round_id in self.rounds:
+                table_version = int(self.rounds[round_id]["table_version"])
             self.probes[nonce] = {
                 "nonce": nonce,
+                "round_id": round_id,
+                "table_version": int(table_version) if table_version is not None else None,
                 "bucket_id": bucket_id,
                 "expected_port": expected_port,
                 "target": target,
@@ -471,6 +545,10 @@ class Store:
                 "sent_at": now_iso(),
                 "receipt": None,
             }
+            if round_id is not None and round_id in self.rounds:
+                rnd = self.rounds[round_id]
+                if nonce not in rnd["nonces"]:
+                    rnd["nonces"].append(nonce)
 
     def record_receipt(
         self, *, port_id: str, bucket_id: int, nonce: str, collector_ts_ms: Optional[int], raw: Optional[str]
@@ -486,47 +564,272 @@ class Store:
             }
             self.receipts[nonce] = receipt
             if nonce in self.probes:
-                self.probes[nonce]["receipt"] = receipt
+                probe = self.probes[nonce]
+                probe["receipt"] = receipt
+                # 迟到回执：若所属轮次已经定稿，只登记为该轮的迟到证据，
+                # 不重算已返回的轮结果，更不会改写当前表版本的核对状态。
+                rid = probe.get("round_id")
+                if rid and rid in self.rounds and self.rounds[rid]["status"] == "completed":
+                    rnd = self.rounds[rid]
+                    late_item = {
+                        "nonce": nonce,
+                        "port_id": port_id,
+                        "bucket_id": bucket_id,
+                        "received_at": receipt["received_at"],
+                    }
+                    if late_item not in rnd["late_receipts"]:
+                        rnd["late_receipts"].append(late_item)
+                        # 仅同步该轮所属版本核对槽上的“迟到计数”；
+                        # 已定稿的 matched/rows 与当前版本指向的轮次均不变。
+                        slot = self.table_checks.get(int(rnd["table_version"]))
+                        if slot is not None and slot.get("round_id") == rid:
+                            slot["late_receipt_count"] = len(rnd["late_receipts"])
             return receipt
 
     def receipts_ready(self, nonces: List[str]) -> bool:
         with self.lock:
             return all(nonce in self.receipts for nonce in nonces)
 
-    def build_round_rows(self, nonces: List[str]) -> List[Dict[str, Any]]:
+    def _build_round_rows_locked(self, rnd: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """按轮次钉住的快照逐包核对回执（期望出口以快照为权威）。"""
+        snapshot = {int(b): str(p) for b, p in rnd["table_snapshot"].items()}
+        rows: List[Dict[str, Any]] = []
+        for nonce in rnd["nonces"]:
+            probe = self.probes.get(nonce)
+            if probe is None:
+                continue
+            bucket = int(probe["bucket_id"])
+            expected = snapshot.get(bucket, str(probe["expected_port"]))
+            receipt = self.receipts.get(nonce)
+            observed = receipt["port_id"] if receipt else None
+            observed_bucket = receipt["bucket_id"] if receipt else None
+            matched = bool(
+                receipt
+                and receipt["port_id"] == expected
+                and observed_bucket == bucket
+            )
+            rows.append(
+                {
+                    "round_id": rnd["round_id"],
+                    "table_version": int(rnd["table_version"]),
+                    "bucket_id": bucket,
+                    "nonce": nonce,
+                    "sent_at": probe["sent_at"],
+                    "expected_port": expected,
+                    "target": probe["target"],
+                    "received": receipt is not None,
+                    "observed_port": observed,
+                    "observed_bucket_id": observed_bucket,
+                    "matched": matched,
+                    "receipted_at": receipt["received_at"] if receipt else None,
+                }
+            )
+        return rows
+
+    def finish_round(self, round_id: str) -> Dict[str, Any]:
+        """聚合回执、按钉版快照核对并定稿轮次。
+
+        定稿摘要只登记到 ``table_checks[本轮钉住的版本]``；因此旧轮（例如 v1）
+        在换表到 v2 之后才完成，也不可能覆盖当前 v2 的核对状态。
+        """
         with self.lock:
-            rows = []
-            for nonce in nonces:
-                probe = self.probes.get(nonce)
-                if probe is None:
-                    continue
-                receipt = self.receipts.get(nonce)
-                observed = receipt["port_id"] if receipt else None
-                observed_bucket = receipt["bucket_id"] if receipt else None
-                matched = bool(
-                    receipt
-                    and receipt["port_id"] == probe["expected_port"]
-                    and observed_bucket == probe["bucket_id"]
-                )
-                rows.append(
-                    {
-                        "bucket_id": probe["bucket_id"],
-                        "nonce": nonce,
-                        "sent_at": probe["sent_at"],
-                        "expected_port": probe["expected_port"],
-                        "target": probe["target"],
-                        "received": receipt is not None,
-                        "observed_port": observed,
-                        "observed_bucket_id": observed_bucket,
-                        "matched": matched,
-                        "receipted_at": receipt["received_at"] if receipt else None,
-                    }
-                )
+            rnd = self.rounds.get(round_id)
+            if rnd is None:
+                raise KeyError(round_id)
+            rows = self._build_round_rows_locked(rnd)
+            rnd["rows"] = rows
+            rnd["status"] = "completed"
+            rnd["finished_at"] = now_iso()
+
+            total = len(rows)
+            receipted = sum(1 for row in rows if row["received"])
+            matched = sum(1 for row in rows if row["matched"])
+            observed_ports: Dict[str, List[int]] = {p: [] for p in PORT_IDS}
+            for row in rows:
+                if row["observed_port"] in observed_ports and row["observed_bucket_id"] is not None:
+                    observed_ports[row["observed_port"]].append(int(row["bucket_id"]))
+
+            summary: Dict[str, Any] = {
+                "round_id": round_id,
+                "table_version": int(rnd["table_version"]),
+                "status": "completed",
+                "created_at": rnd["created_at"],
+                "started_at": rnd["started_at"],
+                "finished_at": rnd["finished_at"],
+                "wait_seconds": rnd["wait_seconds"],
+                "total": total,
+                "receipted": receipted,
+                "matched": matched,
+                "all_matched": total > 0 and matched == total,
+                "observed_buckets_by_port": {p: sorted(set(bs)) for p, bs in observed_ports.items()},
+                "late_receipt_count": len(rnd["late_receipts"]),
+            }
+            rnd["summary"] = summary
+            self.table_checks[int(rnd["table_version"])] = dict(summary)
             self.last_round = rows
-            return json.loads(json.dumps(rows, ensure_ascii=False))
+            self._audit_locked(
+                "probe_round_completed",
+                {
+                    "round_id": round_id,
+                    "table_version": int(rnd["table_version"]),
+                    "total": total,
+                    "receipted": receipted,
+                    "matched": matched,
+                    "all_matched": summary["all_matched"],
+                    "late_receipts": len(rnd["late_receipts"]),
+                },
+            )
+            return self._round_public_locked(rnd)
+
+    def fail_round(self, round_id: str, error: str) -> Optional[Dict[str, Any]]:
+        """轮次在发送/等待阶段异常时定稿为 failed，避免观测状态长期停在 running。
+
+        不写 table_checks：该版本若已有历史 completed 核对，观测仍展示旧结果；
+        否则回到 pending，提示重新发起探测。
+        """
+        with self.lock:
+            rnd = self.rounds.get(round_id)
+            if rnd is None:
+                return None
+            message = str(error)[:500]
+            rnd["status"] = "failed"
+            rnd["finished_at"] = now_iso()
+            rnd["error"] = message
+            rnd["summary"] = {
+                "round_id": round_id,
+                "table_version": int(rnd["table_version"]),
+                "status": "failed",
+                "created_at": rnd["created_at"],
+                "started_at": rnd["started_at"],
+                "finished_at": rnd["finished_at"],
+                "wait_seconds": rnd["wait_seconds"],
+                "total": len(rnd["bucket_ids"]),
+                "receipted": 0,
+                "matched": 0,
+                "all_matched": False,
+                "error": message[:500],
+                "late_receipt_count": len(rnd["late_receipts"]),
+            }
+            self._audit_locked(
+                "probe_round_failed",
+                {
+                    "round_id": round_id,
+                    "table_version": int(rnd["table_version"]),
+                    "error": message[:500],
+                },
+            )
+            return self._round_public_locked(rnd)
+
+    def list_rounds(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self.lock:
+            items = list(self.rounds.values())[-limit:]
+            views: List[Dict[str, Any]] = []
+            for rnd in reversed(items):
+                if rnd.get("summary") is not None:
+                    view = dict(rnd["summary"])
+                else:
+                    view = {
+                        "round_id": rnd["round_id"],
+                        "table_version": int(rnd["table_version"]),
+                        "status": rnd["status"],
+                        "created_at": rnd["created_at"],
+                        "started_at": rnd["started_at"],
+                        "finished_at": rnd["finished_at"],
+                        "wait_seconds": rnd["wait_seconds"],
+                        "total": len(rnd["bucket_ids"]),
+                        "receipted": None,
+                        "matched": None,
+                        "all_matched": None,
+                        "observed_buckets_by_port": None,
+                        "late_receipt_count": len(rnd["late_receipts"]),
+                    }
+                views.append(json.loads(json.dumps(view, ensure_ascii=False)))
+            return views
+
+    def get_round(self, round_id: str) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            rnd = self.rounds.get(round_id)
+            return self._round_public_locked(rnd) if rnd else None
+
+    def _current_check_locked(self, current_version: int) -> Dict[str, Any]:
+        """当前在用表版本的核对状态：pending（尚未核对）/ running（核对中）/ completed。"""
+        running = [
+            rnd
+            for rnd in self.rounds.values()
+            if int(rnd["table_version"]) == current_version and rnd["status"] == "running"
+        ]
+        if running:
+            rnd = max(running, key=lambda r: r["created_at"])
+            return {
+                "table_version": current_version,
+                "state": "running",
+                "status": "running",
+                "checked": False,
+                "verified": False,
+                "round_id": rnd["round_id"],
+                "started_at": rnd["started_at"],
+                "completed_at": None,
+                "message": (
+                    f"当前在用表 v{current_version} 的探测轮 {rnd['round_id']} "
+                    "已按该版表发出，正在等待出口采集器回执。"
+                ),
+                "rows": [],
+            }
+
+        check = self.table_checks.get(current_version)
+        if check is not None:
+            rnd = self.rounds.get(check["round_id"])
+            rows = rnd["rows"] if rnd else []
+            all_matched = bool(check.get("all_matched"))
+            return {
+                "table_version": current_version,
+                "state": "completed",
+                "status": "completed",
+                "checked": True,
+                "verified": all_matched,
+                "round_id": check["round_id"],
+                "started_at": check.get("started_at"),
+                "completed_at": check.get("finished_at"),
+                "finished_at": check.get("finished_at"),
+                "total": check.get("total"),
+                "receipted": check.get("receipted"),
+                "matched": check.get("matched"),
+                "all_matched": all_matched,
+                "observed_buckets_by_port": check.get("observed_buckets_by_port"),
+                "late_receipt_count": check.get("late_receipt_count", 0),
+                "message": (
+                    f"当前在用表 v{current_version} 已由轮次 {check['round_id']} 核对："
+                    f"{check.get('matched')}/{check.get('total')} 个桶出口一致。"
+                    if all_matched
+                    else f"当前在用表 v{current_version} 已由轮次 {check['round_id']} 核对，"
+                    f"但存在无回执/不一致：{check.get('matched')}/{check.get('total')}。"
+                ),
+                "rows": json.loads(json.dumps(rows, ensure_ascii=False)),
+            }
+
+        return {
+            "table_version": current_version,
+            "state": "pending",
+            "status": "pending",
+            "checked": False,
+            "verified": False,
+            "round_id": None,
+            "started_at": None,
+            "completed_at": None,
+            "finished_at": None,
+            "message": (
+                f"当前在用表 v{current_version} 刚生效（或刚重置），"
+                "尚未完成同一表版本的 UDP 探测核对；请发起一轮探测。"
+            ),
+            "rows": [],
+        }
 
     def observations(self, limit: int = 50) -> Dict[str, Any]:
         with self.lock:
+            current_version = int(self.state["version"])
+            current_table = {str(b): str(self.state["active"][b]) for b in BUCKET_IDS}
+            current_check = self._current_check_locked(current_version)
+
             recent = list(self.receipts.values())[-limit:]
             per_port = {p: {"packets": 0, "buckets": {}} for p in PORT_IDS}
             for receipt in self.receipts.values():
@@ -537,8 +840,20 @@ class Store:
                     per_port[port]["buckets"][str(bucket)] = (
                         per_port[port]["buckets"].get(str(bucket), 0) + 1
                     )
+            rounds_view = self.list_rounds(limit=20)
             return {
-                "last_round": json.loads(json.dumps(self.last_round, ensure_ascii=False)),
+                "current_table_version": current_version,
+                # 别名：调用方取当前在用版号时 table_version 字段同样可用
+                "table_version": current_version,
+                "current_table": current_table,
+                "current_check": current_check,
+                # 兼容旧契约：last_round 只放“当前表版本”最近完成轮的逐桶行；
+                # 新表尚未核对时为 []，绝不拿旧版本轮次冒充当前表结果。
+                "last_round": json.loads(
+                    json.dumps(current_check.get("rows", []), ensure_ascii=False)
+                ),
+                "latest_round": rounds_view[0] if rounds_view else None,
+                "rounds": rounds_view,
                 "per_port_received": per_port,
                 "recent_receipts": list(reversed(recent)),
             }

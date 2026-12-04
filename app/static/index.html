@@ -163,13 +163,15 @@
 
     <!-- UDP 探测 -->
     <section class="card half">
-      <h2>📡 带桶号 UDP 探测核对</h2>
-      <p class="hint">按<b>当前在用表</b>把 <span class="mono">ECMP-PROBE-V1 bucket=n nonce=…</span> 发往三个出口采集器（P1:9101 / P2:9102 / P3:9103，容器内 9100），采集器实际收包后回调汇总。</p>
+      <h2>📡 带桶号 UDP 探测核对（轮次钉版）</h2>
+      <p class="hint">每轮在开始时锁定<b>同一版在用表</b>（版本号 + 桶→口快照）再实发 UDP；轮中即使确认改道，本轮仍按该版选口与核对，响应返回所用版号。观测按<b>当前在用版本</b>显示：新表刚生效为「尚未核对」，同版轮次结束才出结果；旧轮晚完成不改写当前表状态。</p>
       <div class="actions">
         <button class="btn primary" id="btn-probe" onclick="runProbe()">发送一轮 12 桶探测并核对</button>
-        <button class="btn" onclick="loadObservations()">查看累计观测</button>
+        <button class="btn" onclick="loadObservations()">查看当前表观测</button>
       </div>
+      <div id="check-status" class="plan-box"><span class="muted">观测状态加载中…</span></div>
       <div id="probe-box" class="plan-box"><span class="muted">尚未探测。</span></div>
+      <div id="rounds-box" class="audit-list plan-box" style="max-height:170px"><span class="muted">轮次历史加载中…</span></div>
     </section>
 
     <!-- 审计 -->
@@ -372,13 +374,13 @@ async function confirmPlan(){
       const reasons = r.verification?.reasons || ["复核未通过"];
       document.getElementById("verify-result").innerHTML =
         `<div class="reason"><b>🛑 确认被拒绝（HTTP 409），在用表保持不变（v${r.state?.table_version??"?"}）：</b><br>${reasons.map(esc).join("<br>")}</div>`;
-      banner("确认失败：已按规则沿用在用表。","err",10000);
-      await loadState();
+      banner("确认失败：已按规则沿用在用表；当前表已有的探测核对结果仍可在下方查看。","err",10000);
+      await loadState(); refreshCheckStatus();
     } else if(res.ok && data.applied){
-      banner(`🎉 复核通过，试排表 ${data.plan_id} 已整表生效，表版本 → v${data.table_version}。建议立即发送 UDP 探测核对。`,"ok",10000);
-      await loadState(); loadAudit();
+      banner(`🎉 复核通过，试排表 ${data.plan_id} 已整表生效，表版本 → v${data.table_version}。观测区已显示“新表尚未核对”，请立即发送 UDP 探测核对新表。`,"ok",12000);
+      await loadState(); loadAudit(); refreshCheckStatus();
       document.getElementById("verify-result").innerHTML =
-        `<div class="alert ok" style="margin-top:10px">✔ 已整表生效：v${data.verification?.current_table_version} → v${data.table_version}；改道 ${data.verification?.moved_traffic_mbps} Mbps。</div>`;
+        `<div class="alert ok" style="margin-top:10px">✔ 已整表生效：v${data.verification?.current_table_version} → v${data.table_version}；改道 ${data.verification?.moved_traffic_mbps} Mbps。新表尚未完成 UDP 核对。</div>`;
     } else {
       banner("确认异常："+(extractErr(data)||res.status),"err");
     }
@@ -388,23 +390,79 @@ async function confirmPlan(){
 
 function renderRound(r){
   const box=document.getElementById("probe-box");
-  const rows = r.rows.map(row=>`
+  const rows = r.rows || [];
+  const rowHtml = rows.map(row=>`
     <tr style="${row.matched?'':'background:rgba(239,68,68,.12)'}">
-      <td><b>桶 ${row.bucket_id}</b></td>
+      <td><b>桶 ${row.bucket_id}</b>${row.table_version!=null?`<div class="muted mono" style="font-size:11px">v${row.table_version}</div>`:''}</td>
       <td><span class="port-tag ${row.expected_port}">${row.expected_port}</span></td>
-      <td class="mono muted">${esc(row.target)}</td>
+      <td class="mono muted">${esc(row.target||'')}</td>
       <td>${row.received?`<span class="port-tag ${row.observed_port}">${row.observed_port}</span> <span class="muted">(桶${row.observed_bucket_id})</span>`:'<span class="tag-bad">无回执</span>'}</td>
       <td>${row.matched?'<span class="tag-ok">✔ 一致</span>':'<span class="tag-bad">✘ 不一致</span>'}</td>
     </tr>`).join("");
-  const summary = PORT_IDS.map(p=>`<span class="chip">${p} 实收尾号桶: <b>${esc((r.observed_buckets_by_port[p]||[]).join(","))||"—"}</b></span>`).join("");
+  const observed = r.observed_buckets_by_port || {};
+  const summary = PORT_IDS.map(p=>`<span class="chip">${p} 实收尾号桶: <b>${esc((observed[p]||[]).join(","))||"—"}</b></span>`).join("");
+  const versionChip = r.table_version!=null
+    ? `<span class="chip">本轮所用表 <b style="color:var(--move)">v${r.table_version}</b>${
+        r.current_table_version!=null && r.current_table_version!==r.table_version
+          ? ` <span style="color:var(--warn)">｜返回时当前 v${r.current_table_version}</span>` : ''}</span>`
+    : '';
+  const roundChip = r.round_id ? `<span class="chip">轮次 <b class="mono">${esc(r.round_id)}</b></span>` : '';
+  const changedWarn = r.table_changed_during_round
+    ? `<div class="alert err" style="margin:8px 0">⚠️ 本轮发包/等回执期间网管确认了改道：本轮已全程按钉住的 <b>v${r.table_version}</b> 选口并核对（结果如上，仍属同一版表）；当前在用表已是 <b>v${r.current_table_version}</b>，其核对状态见上方“当前表核对状态”，需对新表再发一轮探测。</div>`
+    : '';
   box.innerHTML = `
+    ${changedWarn}
     <div class="kv">
-      <span class="chip">报文 <b class="mono">${esc(r.protocol)}</b></span>
-      <span class="chip">回执 <b>${r.receipted}/${r.total}</b></span>
-      <span class="chip">核对一致 <b style="color:${r.all_matched?'var(--ok)':'var(--bad)'}">${r.matched}/${r.total}</b></span>
+      ${roundChip}
+      ${versionChip}
+      <span class="chip">报文 <b class="mono">${esc(r.protocol||"ECMP-PROBE-V1")}</b></span>
+      <span class="chip">回执 <b>${r.receipted??'-'}/${r.total??rows.length}</b></span>
+      <span class="chip">核对一致 <b style="color:${r.all_matched?'var(--ok)':'var(--bad)'}">${r.matched??0}/${r.total??rows.length}</b></span>
+      ${r.late_receipt_count?`<span class="chip">迟到回执 <b style="color:var(--warn)">${r.late_receipt_count}</b></span>`:''}
     </div>
     <div class="kv">${summary}</div>
-    <table><thead><tr><th>桶</th><th>期望出口</th><th>探测目标</th><th>实际收到</th><th>核对</th></tr></thead><tbody>${rows}</tbody></table>`;
+    <table><thead><tr><th>桶</th><th>期望出口(钉版)</th><th>探测目标</th><th>实际收到</th><th>核对</th></tr></thead><tbody>${rowHtml}</tbody></table>`;
+}
+
+function checkStatusHtml(cc){
+  if(!cc) return '<span class="muted">暂无核对状态。</span>';
+  const v = cc.table_version;
+  if(cc.state==="pending"){
+    return `<div class="alert" style="background:#2b2410;border-color:#854d0e;color:#fde68a;margin-bottom:0">⏳ <b>当前在用表 v${v} 尚未核对</b><br><span style="color:#fcd34d">${esc(cc.message||"")}</span></div>`;
+  }
+  if(cc.state==="running"){
+    return `<div class="alert info" style="margin-bottom:0"><span class="pulse">📡</span> <b>当前在用表 v${v} 核对中</b>（轮次 <span class="mono">${esc(cc.round_id||"")}</span>）：已按 v${v} 快照发包，正在等待出口采集器回执…</div>`;
+  }
+  const ok = cc.all_matched;
+  return `<div class="alert ${ok?"ok":"err"}" style="margin-bottom:0">${ok?"✔":"⚠️"} <b>当前在用表 v${v} 已核对</b>（轮次 <span class="mono">${esc(cc.round_id||"")}</span>）：
+    回执 ${cc.receipted}/${cc.total}，出口一致 <b>${cc.matched}/${cc.total}</b>${cc.late_receipt_count?`，另有迟到回执 ${cc.late_receipt_count} 条`:''}。
+    <div class="muted" style="color:inherit;opacity:.85">${esc(cc.message||"")}</div></div>`;
+}
+
+function renderRoundsList(rounds){
+  const box=document.getElementById("rounds-box");
+  if(!rounds || !rounds.length){ box.innerHTML='<span class="muted">暂无探测轮次。</span>'; return; }
+  box.innerHTML = rounds.slice(0,10).map(r=>{
+    const st = r.status==="running"
+      ? '<span class="tag-warn">进行中</span>'
+      : (r.all_matched ? '<span class="tag-ok">全匹配</span>'
+                        : `<span class="tag-bad">${r.matched??"-"}/${r.total??"-"}</span>`);
+    const ts = (r.finished_at||r.started_at||"").slice(11,19);
+    return `<div class="audit-item" style="grid-template-columns:96px 110px 1fr">
+      <span class="t mono">${esc((r.round_id||"").replace("rnd_","").slice(0,10))}</span>
+      <span>表 v${r.table_version} ${st}</span>
+      <span class="d" title="${esc(r.finished_at||r.started_at||"")}">${esc(ts)} · 回执 ${r.receipted??"-"}/${r.total??"-"}${r.late_receipt_count?` · 迟到 ${r.late_receipt_count}`:""}</span></div>`;
+  }).join("");
+}
+
+async function refreshCheckStatus(){
+  try{
+    const {data} = await api("/api/probe/observations");
+    if(!data) return;
+    const el = document.getElementById("check-status");
+    if(el) el.innerHTML = checkStatusHtml(data.current_check);
+    renderRoundsList(data.rounds);
+  }catch(e){ /* 轮询失败静默，下一轮再试 */ }
 }
 
 async function runProbe(){
@@ -413,9 +471,14 @@ async function runProbe(){
     const {status,data} = await api("/api/probe/round",{method:"POST",body:JSON.stringify({wait_seconds:4})});
     if(status>=400) throw new Error(extractErr(data));
     renderRound(data);
-    banner(data.all_matched?`✔ UDP 探测核对：${data.matched}/${data.total} 个桶的实际收包出口与在用表一致。`
-                           :`⚠️ UDP 探测存在不一致或无回执（${data.matched}/${data.total}），请检查采集器。`,
+    refreshCheckStatus();
+    if(data.table_changed_during_round){
+      banner(`⚠️ 本轮钉在 v${data.table_version}（发起时在用版），期间表已换到 v${data.current_table_version}；本轮 ${data.matched}/${data.total} 一致，新表需再发一轮核对。`,"err",12000);
+    } else {
+      banner(data.all_matched?`✔ UDP 探测核对（表 v${data.table_version}）：${data.matched}/${data.total} 个桶实际收包出口与该版在用表一致。`
+                             :`⚠️ UDP 探测存在不一致或无回执（${data.matched}/${data.total}），请检查采集器。`,
             data.all_matched?"ok":"err", 9000);
+    }
     loadAudit();
   }catch(e){ banner("探测失败："+e.message,"err"); }
   finally{ btn.disabled=false; btn.textContent="发送一轮 12 桶探测并核对"; }
@@ -424,9 +487,21 @@ async function runProbe(){
 async function loadObservations(){
   try{
     const {data} = await api("/api/probe/observations");
-    if(data.last_round && data.last_round.length){ renderRound({rows:data.last_round,
-      observed_buckets_by_port: Object.fromEntries(PORT_IDS.map(p=>[p,Object.keys(data.per_port_received[p].buckets).map(Number)]))}); }
-    else banner("暂无探测记录，请先发送一轮探测。","info");
+    if(!data) return;
+    document.getElementById("check-status").innerHTML = checkStatusHtml(data.current_check);
+    renderRoundsList(data.rounds);
+    const cc = data.current_check || {};
+    if(cc.state==="completed" && (cc.rows||[]).length){
+      renderRound(cc);
+      banner(`已载入当前在用表 v${data.current_table_version} 的最近核对轮 ${cc.round_id}（${cc.matched}/${cc.total} 一致）。`,"info",5000);
+    } else if(cc.state==="pending"){
+      document.getElementById("probe-box").innerHTML =
+        `<div class="alert" style="background:#2b2410;border-color:#854d0e;color:#fde68a">⏳ 当前表 v${data.current_table_version} 尚未核对，暂无矩阵；请发起一轮探测。旧版本轮次见下方轮次历史。</div>`;
+    } else if(cc.state==="running"){
+      document.getElementById("probe-box").innerHTML = '<span class="muted pulse">当前版本探测轮进行中，完成后可点“查看当前表观测”刷新…</span>';
+    } else {
+      document.getElementById("probe-box").innerHTML = '<span class="muted">暂无探测记录，请先发送一轮探测。</span>';
+    }
   }catch(e){ banner("读取观测失败："+e.message,"err"); }
 }
 
@@ -463,18 +538,22 @@ async function resetAll(){
     currentPlan=null;
     document.getElementById("plan-box").innerHTML='<span class="muted">尚未生成方案。</span>';
     document.getElementById("probe-box").innerHTML='<span class="muted">尚未探测。</span>';
+    document.getElementById("check-status").innerHTML='<span class="muted">观测状态加载中…</span>';
+    document.getElementById("rounds-box").innerHTML='<span class="muted">轮次历史加载中…</span>';
     document.getElementById("btn-verify").disabled=true;
     document.getElementById("btn-confirm").disabled=true;
-    renderState(data); loadAudit(); loadHealth();
-    banner("✔ 已恢复种子基线：P1 超载（桶1-5=500 > 400），改道上限 300。","ok");
+    renderState(data); loadAudit(); loadHealth(); refreshCheckStatus();
+    banner("✔ 已恢复种子基线：P1 超载（桶1-5=500 > 400），改道上限 300；探测核对状态已随重置清空。","ok");
   }catch(e){ banner("重置失败："+e.message,"err"); }
 }
 
 buildRateInputs();
 loadState();
 loadAudit();
+refreshCheckStatus();
 setInterval(loadHealth, 5000);
 setInterval(loadAudit, 15000);
+setInterval(refreshCheckStatus, 4000);
 </script>
 </body>
 </html>

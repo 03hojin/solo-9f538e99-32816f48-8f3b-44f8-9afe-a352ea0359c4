@@ -1,0 +1,15 @@
+[hook] confirm mid-round applied = True -> v 2
+
+===== 旧代码 /api/probe/round 返回 =====
+响应是否含 table_version 字段: False
+all_matched = True  matched = 12 / 12
+与轮首 v1 快照选口不一致的行 (桶, 轮内实际期望, v1应为, 实收尾, match):
+    (5, 'P3', 'P1', 'P3', True)
+桶5 行: {'expected_port': 'P3', 'observed_port': 'P3', 'matched': True}
+
+===== 旧代码 /api/probe/observations 返回键 =====
+keys = ['last_round', 'per_port_received', 'recent_receipts']
+当前 state 版本 = 2 | observations 是否有 current_check/current_table_version: False False
+last_round 行数 = 12 | last_round[0] 是否带 table_version: False
+
+结论: 旧实现一轮混用 v1/v2 选口却报 all_matched=True，且观测接口无版本核对状态。

@@ -1,0 +1,85 @@
+==============================================================================
+探测轮钉版 / 观测状态机 —— 交错自测（真实 uvicorn + 真实 UDP 伪采集器）
+时间=2026-12-04T05:51:16  BASE=http://127.0.0.1:18000
+采集器 UDP={'P1': 19101, 'P2': 19102, 'P3': 19103}  令牌=race-verify-token
+实录=/workspace/artifacts/race-verification.txt  uvicorn 日志=/workspace/artifacts/race-uvicorn.log
+==============================================================================
+[准备] 3 个伪出口采集器已在 {'P1': 19101, 'P2': 19102, 'P3': 19103} 监听 UDP
+[健康检查] /healthz v1 targets={'P1': '127.0.0.1:19101', 'P2': '127.0.0.1:19102', 'P3': '127.0.0.1:19103'}
+  [PASS] Docker 等价栈 /docs Swagger UI 可访问（HTTP 200）
+  [PASS] OpenAPI 包含 /api/probe/round、/observations、/rounds、/rounds/{id}
+  [PASS] POST /api/reset 恢复种子 v1
+  [PASS] 种子 v1：桶 5 在 P1
+  [PASS] 生成标准改道方案（桶5 P1→P3）
+
+------------------------------------------------------------------------------
+场景 1：旧轮 R1 等回执期间确认改道（回执人为延迟 2.5s）
+------------------------------------------------------------------------------
+  [PASS] R1 的 12 个 UDP 包已被伪采集器真实收到（发送阶段完成）
+  [PASS] 旧轮等待期间确认改道成功
+  [PASS] 表版本 1 → 2
+  [PASS] 观测接口当前版本=v2
+  [PASS] 改道刚生效：current_check.state=pending（新表尚未核对）
+  [PASS] pending 时 last_round 为空数组（不拿旧轮冒充）
+  [PASS] 旧轮 R1 在等待窗口内完成返回
+  [PASS] R1 HTTP 200 返回轮结果
+  R1: round_id=rnd_f222a3eafb9d 所用表版本=v1 当前版本=v2 中途换表=True 回执=12/12 匹配=12 all_matched=True
+  [PASS] R1 返回所用版号 table_version=1（钉住轮首表）
+  [PASS] R1 标注返回时刻已是 v2 且本轮期间发生换表
+  [PASS] R1 按 v1 快照核对：12/12 回执且全部 MATCH（不是混表后的假全匹配）
+  [PASS] R1 桶 5 按 v1 期望/实测均为 P1（确认发生在发包之后，本轮不使用 v2）
+  [PASS] R1 全部 12 行期望出口均等于钉住的 v1 快照
+  [PASS] 伪采集器真实收包口与 R1 钉版选口一一对应（12/12）
+  [PASS] 旧轮 R1 晚完成后，观测接口仍显示当前 v2 尚未核对（R1 只归档 v1）
+  [PASS] 轮次历史中 R1 以 table_version=1 completed 归档
+  [PASS] R1 的 12 条迟到回执均已落库并出现在 recent_receipts
+
+------------------------------------------------------------------------------
+场景 2：确认成功后发起 R2（回执立即返回），必须使用新表 v2
+------------------------------------------------------------------------------
+  [PASS] R2 HTTP 200
+  R2: round_id=rnd_d8dc2541da14 所用表版本=v2 中途换表=False 匹配=12/12
+  [PASS] R2 钉住并使用新表 v2，本轮期间未再换表
+  [PASS] R2 按 v2 核对 12/12 全部 MATCH
+  [PASS] 新表下桶 5 的包实际由 P3 采集器收到（P1 不再收桶5）
+  [PASS] 各口实际收桶集合符合 v2：P1=[1-4]、P3=[5,10,11,12]
+  [PASS] 新表探测结束后：观测接口给出 v2 completed 结果并指向 R2
+  [PASS] observations.last_round 为当前 v2 的 12 行矩阵
+  [PASS] GET /api/probe/rounds/{id} 返回 R2 详情且版号=2
+
+------------------------------------------------------------------------------
+场景 3：确认失败 —— 当前表 v2 已有的 R2 核对结果必须照常可查
+------------------------------------------------------------------------------
+  [PASS] 在 v2 上生成方案（base_table_version=2）
+  [PASS] 方案生成后把桶 1 速率改为 150（使 v2 中 P1=450 超载）
+  [PASS] 旧方案确认返回 409 且 applied=false
+  [PASS] 复核原因指出 P1 最新负载 450 > 400
+  [PASS] 确认失败后在用表保持 v2 不变（桶5=P3、桶1=P1）
+  [PASS] 确认失败后观测接口中 v2 的 R2 结果原样可查
+  [PASS] R2 轮次详情在确认失败后仍可查询
+
+------------------------------------------------------------------------------
+收尾：审计尾部（应含 probe_round_started/completed、table_applied、confirm_rejected）
+------------------------------------------------------------------------------
+  [PASS] 审计含事件 probe_round_started
+  [PASS] 审计含事件 probe_round_completed
+  [PASS] 审计含事件 table_applied
+  [PASS] 审计含事件 confirm_rejected
+  # 11 05:51:19  confirm_rejected  {"plan_id": "pl_851430431ca9", "reasons": ["端口容量复核失败：P1 按最新速率预计负载 450 Mbps > 容量 400 Mbps（超载 50 Mbps）"]}
+  # 10 05:51:19  rate_updated  {"bucket_id": 1, "old_mbps": 100, "new_mbps": 150}
+  #  9 05:51:19  plan_created  {"plan_id": "pl_851430431ca9", "feasible": true, "moved_traffic_mbps": 0, "moved_buckets": [], "diagnostics": []}
+  #  8 05:51:19  probe_round_completed  {"round_id": "rnd_d8dc2541da14", "table_version": 2, "total": 12, "receipted": 12, "matched": 12, "all_matched": true, "
+  #  7 05:51:19  probe_round_started  {"round_id": "rnd_d8dc2541da14", "table_version": 2, "bucket_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "wait_second
+  #  6 05:51:19  probe_round_completed  {"round_id": "rnd_f222a3eafb9d", "table_version": 1, "total": 12, "receipted": 12, "matched": 12, "all_matched": true, "
+  #  5 05:51:17  table_applied  {"plan_id": "pl_4a9d6f2030e3", "from_version": 1, "to_version": 2, "moved_traffic_mbps": 100, "moved_buckets": [5], "tab
+  #  4 05:51:16  probe_round_started  {"round_id": "rnd_f222a3eafb9d", "table_version": 1, "bucket_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "wait_second
+  #  3 05:51:16  plan_created  {"plan_id": "pl_4a9d6f2030e3", "feasible": true, "moved_traffic_mbps": 100, "moved_buckets": [5], "diagnostics": []}
+  #  2 05:51:16  reset_to_seed  {"reason": "operator/demo reset"}
+  #  1 05:51:16  system_start  {"state_file": "/tmp/ecmp-race-state-4m06tugv/state.json"}
+
+==============================================================================
+交错自测结果：全部断言通过 ✔
+已验证：发包/确认交错钉版、旧轮晚定稿不改写当前核对状态、旧回执迟到留证、
+        确认成功后新轮用新表、确认失败时当前表结果照常可查、/docs 契约可访问。
+实录: /workspace/artifacts/race-verification.txt
+==============================================================================
